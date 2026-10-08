@@ -688,32 +688,123 @@ def write_job_index(
     except ValueError:
       pass
 
-  def _design_status(design: design_manifest.ResolvedDesign) -> str:
+  def _design_record(design: design_manifest.ResolvedDesign) -> dict[str, Any]:
+    rejection = read_unindexed_rejection(out_path, design)
+    if rejection is not None:
+      return {
+          'design_num': design.design_num,
+          'seed': design.seed,
+          'prefix': design.prefix,
+          'metadata_filename': design.metadata_filename,
+          'status': 'rejected_unindexed_motif',
+          'rejection_reason': rejection['reason'],
+          'unindexed_motif_metrics': rejection['metrics'],
+      }
     if completed_design_nums is not None:
       is_done = design.design_num in completed_design_nums
     else:
       is_done = design.is_complete(out_path)
-    return 'complete' if is_done else 'pending'
+    return {
+        'design_num': design.design_num,
+        'seed': design.seed,
+        'prefix': design.prefix,
+        'metadata_filename': design.metadata_filename,
+        'status': 'complete' if is_done else 'pending',
+    }
 
   job_entry = {
       'job_name': job.name,
       'prefix': job.prefix,
       'num_designs': job.design_count,
       'spec_hash': job.spec_hash(),
-      'designs': [
-          {
-              'design_num': design.design_num,
-              'seed': design.seed,
-              'prefix': design.prefix,
-              'metadata_filename': design.metadata_filename,
-              'status': _design_status(design),
-          }
-          for design in designs
-      ],
+      'designs': [_design_record(design) for design in designs],
   }
   existing_jobs[job.name] = job_entry
   index = {**job_entry, 'jobs': existing_jobs}
   index_path.write_text(json.dumps(index, indent=2) + '\n')
+
+
+def unindexed_motif_rejection_reason(metrics: Mapping[str, Any]) -> str | None:
+  """Returns a design rejection reason when an unindexed motif is incomplete."""
+  value = metrics.get('unindexed_motif_num_unmatched_residues', 0)
+  try:
+    unmatched = int(value or 0)
+  except (TypeError, ValueError):
+    return f'Invalid unindexed motif unmatched-residue count: {value!r}'
+  if unmatched > 0:
+    return (
+        f'Unindexed motif matching left {unmatched} requested residue(s) '
+        'unmatched.'
+    )
+  return None
+
+
+def _unindexed_rejection_path(
+    metadata_root: epath.Path, design: design_manifest.ResolvedDesign
+) -> epath.Path:
+  return metadata_root / 'rejected' / f'{design.prefix}.json'
+
+
+def read_unindexed_rejection(
+    metadata_root: epath.Path, design: design_manifest.ResolvedDesign
+) -> dict[str, Any] | None:
+  """Reads a terminal unindexed-motif rejection record, if present."""
+  path = _unindexed_rejection_path(metadata_root, design)
+  if not path.exists():
+    return None
+  record = json.loads(path.read_text())
+  if int(record.get('seed', -1)) != design.seed:
+    raise ValueError(
+        f'Design {design.design_num} of job {design.job.name!r} was rejected '
+        f'with seed {record.get("seed")}, but the manifest now gives seed '
+        f'{design.seed}. Use a fresh output_dir, or pass --noresume.'
+    )
+  return record
+
+
+def _write_unindexed_rejection(
+    metadata_root: epath.Path,
+    design: design_manifest.ResolvedDesign,
+    metrics: Mapping[str, Any],
+    reason: str,
+) -> None:
+  path = _unindexed_rejection_path(metadata_root, design)
+  path.parent.mkdir(parents=True, exist_ok=True)
+  path.write_text(json.dumps({
+      'status': 'rejected_unindexed_motif',
+      'reason': reason,
+      'design_num': design.design_num,
+      'seed': design.seed,
+      'job_name': design.job.name,
+      'metrics': dict(metrics),
+  }, indent=2) + '\n')
+
+
+def _quarantine_completed_design(
+    design: design_manifest.ResolvedDesign,
+    output_dir: epath.Path,
+    metadata_root: epath.Path,
+    metrics: Mapping[str, Any],
+    reason: str,
+) -> None:
+  """Removes an already-written bad design from downstream discovery."""
+  _write_unindexed_rejection(metadata_root, design, metrics, reason)
+  artifact_dir = output_dir / 'rejected' / design.prefix
+  artifact_dir.mkdir(parents=True, exist_ok=True)
+  for suffix in (
+      design_manifest.PDB_SUFFIX,
+      design_manifest.CIF_SUFFIX,
+      design_manifest.FASTA_SUFFIX,
+      design_manifest.MOTIF_CIF_SUFFIX,
+  ):
+    artifact = output_dir / f'{design.prefix}{suffix}'
+    if artifact.exists():
+      artifact.rename(artifact_dir / artifact.name)
+  metadata_path = metadata_root / design.metadata_filename
+  if metadata_path.exists():
+    metadata_dir = metadata_root / 'rejected' / design.prefix
+    metadata_dir.mkdir(parents=True, exist_ok=True)
+    metadata_path.rename(metadata_dir / metadata_path.name)
 
 
 def check_resume_compatible(
@@ -815,6 +906,7 @@ def main(argv: Sequence[str]) -> None:
         for design in designs:
           if metadata_root is not None:
             (metadata_root / design.metadata_filename).unlink(missing_ok=True)
+            _unindexed_rejection_path(metadata_root, design).unlink(missing_ok=True)
           if output_root is not None:
             for suffix in (
                 design_manifest.PDB_SUFFIX,
@@ -827,14 +919,51 @@ def main(argv: Sequence[str]) -> None:
         check_resume_compatible(job, metadata_root)
       build_spec(job)
       for design in designs:
+        rejection = (
+            read_unindexed_rejection(metadata_root, design)
+            if _RESUME.value and metadata_root is not None
+            else None
+        )
+        if rejection is not None:
+          logging.info(
+              'Skipping design %d of job %s; it was rejected for an '
+              'unmatched unindexed motif residue.',
+              design.design_num,
+              job.name,
+          )
+          continue
         if (
             _RESUME.value
             and metadata_root is not None
             and design.is_complete(metadata_root)
         ):
           check_resumed_seed(design, metadata_root)
+          metadata = json.loads(
+              (metadata_root / design.metadata_filename).read_text()
+          )
+          metrics = metadata.get('unindexed_motif_metrics') or {}
+          rejection_reason = unindexed_motif_rejection_reason(metrics)
+          if rejection_reason is not None:
+            _quarantine_completed_design(
+                design,
+                output_root,
+                metadata_root,
+                metrics,
+                rejection_reason,
+            )
+            logging.warning(
+                'Design %d of job %s was rejected during resume: %s',
+                design.design_num,
+                job.name,
+                rejection_reason,
+            )
+          continue
         else:
           total_pending += 1
+      if metadata_root is not None:
+        # Refresh statuses after migrating any previously completed but
+        # unmatched unindexed-motif designs into the rejection ledger.
+        write_job_index(job, metadata_root, designs)
 
     if (
         output_root is not None
@@ -882,6 +1011,7 @@ def main(argv: Sequence[str]) -> None:
   params = None
   num_generated = 0
   num_skipped = 0
+  num_rejected = 0
   design_idx = 0
 
   for job in manifest.designs:
@@ -899,7 +1029,9 @@ def main(argv: Sequence[str]) -> None:
     completed_design_nums: set[int] = set()
     if _RESUME.value and metadata_root is not None:
       for design in designs:
-        if design.is_complete(metadata_root):
+        if read_unindexed_rejection(metadata_root, design) is not None:
+          num_rejected += 1
+        elif design.is_complete(metadata_root):
           completed_design_nums.add(design.design_num)
 
     for design in designs:
@@ -907,6 +1039,18 @@ def main(argv: Sequence[str]) -> None:
       design_idx += 1
       if not my_turn:
         continue
+
+      if _RESUME.value and metadata_root is not None:
+        rejection = read_unindexed_rejection(metadata_root, design)
+        if rejection is not None:
+          logging.info(
+              'Skipping design %d of job %s; %s',
+              design.design_num,
+              job.name,
+              rejection['reason'],
+          )
+          num_skipped += 1
+          continue
 
       if (
           _RESUME.value
@@ -980,6 +1124,28 @@ def main(argv: Sequence[str]) -> None:
                 'unindexed_motif_matched_residues', ''
             ),
         )
+        unindexed_metrics = unindexed_result.metrics
+        rejection_reason = unindexed_motif_rejection_reason(unindexed_metrics)
+        if rejection_reason is not None:
+          logging.warning(
+              'Rejecting design %d of job %s before publishing outputs: %s',
+              design.design_num,
+              job.name,
+              rejection_reason,
+          )
+          if metadata_root is not None:
+            _write_unindexed_rejection(
+                metadata_root,
+                design,
+                unindexed_metrics,
+                rejection_reason,
+            )
+            if _NUM_WORKERS.value == 1:
+              write_job_index(
+                  job, metadata_root, designs, completed_design_nums
+              )
+          num_rejected += 1
+          continue
 
       validate_output(output=output, dinput=initial_dinput, aux=aux)
 
@@ -1005,8 +1171,10 @@ def main(argv: Sequence[str]) -> None:
       num_generated += 1
 
   logging.info(
-      'AlphaProtein Novo completed: %d design(s) generated, %d skipped.',
+      'AlphaProtein Novo completed: %d design(s) generated, %d rejected, '
+      '%d skipped.',
       num_generated,
+      num_rejected,
       num_skipped,
   )
 

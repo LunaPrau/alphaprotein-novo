@@ -44,6 +44,7 @@ import enum
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 from typing import Any
@@ -242,6 +243,7 @@ def _write_index(
     manifest_path: epath.PathLike,
     manifest: design_manifest.Manifest,
     resequence_enabled: bool,
+    stages_run: Sequence[Stage] | None = None,
 ) -> None:
   """Records the settings that produced this campaign."""
   jobs = {}
@@ -265,13 +267,18 @@ def _write_index(
     except json.JSONDecodeError:
       pass
 
-  current_stages = {
-      str(stage)
+  executed_stages = stages_run if stages_run is not None else [
+      stage
       for stage in Stage
       if _should_run(stage=stage)
       and (stage != Stage.RESEQUENCE or resequence_enabled)
-  }
-  all_stages = previous_stages | current_stages
+  ]
+  current_stages = {str(stage) for stage in executed_stages}
+  all_stages = (
+      current_stages
+      if stages_run is not None
+      else previous_stages | current_stages
+  )
   index = {
       'manifest_path': str(manifest_path),
       'manifest_sha256': manifest_sha256,
@@ -335,8 +342,35 @@ def run_pipeline(
             output_dir=generation_root,
             model_dir=_APN_MODEL_DIR.value,
             resume=_RESUME.value,
-        ),
+      ),
     )
+
+  if (
+      _should_run(stage=Stage.GENERATION)
+      and not list(generation_root.glob(f'*{design_manifest.FASTA_SUFFIX}'))
+  ):
+    logging.warning(
+        'Generation produced no accepted designs; skipping resequencing, '
+        'folding, and evaluation.'
+    )
+    # Leave empty stage directories so campaign evaluators can report the
+    # rejected designs as missing/unscorable without invoking downstream models.
+    for empty_stage_dir in (
+        resequence_root,
+        folding_root,
+        out_dir / _EVALUATION_DIRNAME,
+    ):
+      if empty_stage_dir.exists():
+        shutil.rmtree(empty_stage_dir)
+      empty_stage_dir.mkdir(parents=True, exist_ok=True)
+    _write_index(
+        out_dir=out_dir,
+        manifest_path=manifest_path,
+        manifest=manifest,
+        resequence_enabled=resequence.enabled,
+        stages_run=[Stage.GENERATION],
+    )
+    return
 
   if resequence.enabled and _should_run(stage=Stage.RESEQUENCE):
     _require(

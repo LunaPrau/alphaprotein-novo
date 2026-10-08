@@ -457,7 +457,15 @@ prefix used in Stages 3 and 4.
     with one row per design containing all scalar aggregated and per-seed
     metrics across states.
 -   `metadata/designs.json`: Index written by Stage 1 mapping generated designs
-    to seeds, prefixes, and completion status.
+    to seeds, prefixes, and per-design status (`complete`, `pending`, or
+    `rejected_unindexed_motif`). Rejected unindexed-motif designs include the
+    matcher metrics and reason and are excluded from downstream stages.
+-   `metadata/rejected/<prefix>.json`: Terminal rejection record for a design
+    whose generated structure did not match every requested unindexed motif
+    residue. On resume, the design remains rejected rather than being
+    regenerated. Previously written files are moved under
+    `01_generation/rejected/<prefix>/` so downstream discovery cannot consume
+    them.
 -   `pipeline_index.json`: Campaign-level record written by `run_pipeline.py`
     with the manifest path, SHA-256 hash, completed stages, and design prefixes.
 
